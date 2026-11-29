@@ -10,7 +10,7 @@
 [![GeckoView](https://img.shields.io/badge/Engine-GeckoView%20153-FF7139?style=for-the-badge&logo=firefox&logoColor=white)](https://mozilla.github.io/geckoview/)
 [![Release](https://img.shields.io/github/v/release/PardheevKomakula/SpotiPlay?style=for-the-badge&color=1DB954&label=Latest%20Release)](https://github.com/PardheevKomakula/SpotiPlay/releases/latest)
 
-[📥 Download APKs](#-download) • [✨ Features](#-features) • [🏗️ Architecture](#️-architecture) • [🛠️ Build from Source](#️-build-from-source)
+[🌐 Download Website](https://pardheevkomakula.github.io/SpotiPlay/) • [📥 Releases](https://github.com/PardheevKomakula/SpotiPlay/releases/latest) • [✨ Features](#-features) • [🏗️ Architecture](#️-architecture) • [🛠️ Build from Source](#️-build-from-source)
 
 </div>
 
