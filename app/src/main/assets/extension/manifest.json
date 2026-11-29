@@ -1,0 +1,33 @@
+{
+  "manifest_version": 2,
+  "name": "SpotiPlay Desktop Spoof",
+  "version": "1.0",
+  "description": "Injects desktop environment spoofing and surgical ad filtering",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "spotiplay@project.lol"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://open.spotify.com/*",
+        "*://accounts.spotify.com/*"
+      ],
+      "js": ["spoof.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "permissions": [
+    "geckoViewAddons",
+    "nativeMessaging",
+    "nativeMessagingFromContent",
+    "webRequest",
+    "webRequestBlocking",
+    "<all_urls>"
+  ]
+}

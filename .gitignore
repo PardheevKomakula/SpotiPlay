@@ -1,0 +1,35 @@
+# Gradle & Build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local environment & IDE
+local.properties
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Binaries & Signing
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+
+# Logs & Crash dumps
+*.log
+crash_full.log
+replay_pid*.log
+
+# Local reference, notes & agent config (not part of app source)
+reference/
+.claude/
+PRD.md
+PROMPT.md
