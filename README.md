@@ -8,7 +8,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![GeckoView](https://img.shields.io/badge/Engine-GeckoView%20153-FF7139?style=for-the-badge&logo=firefox&logoColor=white)](https://mozilla.github.io/geckoview/)
-[![Release](https://img.shields.io/github/v/release/YOUR_USERNAME/SpotiPlay?style=for-the-badge&color=1DB954&label=Latest%20Release)](https://github.com/YOUR_USERNAME/SpotiPlay/releases/latest)
+[![Release](https://img.shields.io/github/v/release/PardheevKomakula/SpotiPlay?style=for-the-badge&color=1DB954&label=Latest%20Release)](https://github.com/PardheevKomakula/SpotiPlay/releases/latest)
 
 [📥 Download APKs](#-download) • [✨ Features](#-features) • [🏗️ Architecture](#️-architecture) • [🛠️ Build from Source](#️-build-from-source)
 
@@ -18,13 +18,13 @@
 
 ## 📥 Download
 
-Grab the APK built for your device's CPU architecture from [**GitHub Releases**](https://github.com/YOUR_USERNAME/SpotiPlay/releases/latest):
+Grab the APK built for your device's CPU architecture from [**GitHub Releases**](https://github.com/PardheevKomakula/SpotiPlay/releases/latest):
 
 | Architecture | Device Compatibility | Direct Download |
 |---|---|---|
-| **`arm64-v8a`** *(ARMv8)* | Most modern Android phones (2017+) — **Recommended** | [**Download ARM64 APK**](https://github.com/YOUR_USERNAME/SpotiPlay/releases/latest/download/app-arm64-v8a-release.apk) |
-| **`armeabi-v7a`** *(ARMv7)* | Older / budget 32-bit Android devices | [**Download ARMv7 APK**](https://github.com/YOUR_USERNAME/SpotiPlay/releases/latest/download/app-armeabi-v7a-release.apk) |
-| **`x86_64`** | Android Emulators, Chromebooks & x86 tablets | [**Download x86_64 APK**](https://github.com/YOUR_USERNAME/SpotiPlay/releases/latest/download/app-x86_64-release.apk) |
+| **`arm64-v8a`** *(ARMv8)* | Most modern Android phones (2017+) — **Recommended** | [**Download ARM64 APK**](https://github.com/PardheevKomakula/SpotiPlay/releases/latest/download/app-arm64-v8a-release.apk) |
+| **`armeabi-v7a`** *(ARMv7)* | Older / budget 32-bit Android devices | [**Download ARMv7 APK**](https://github.com/PardheevKomakula/SpotiPlay/releases/latest/download/app-armeabi-v7a-release.apk) |
+| **`x86_64`** | Android Emulators, Chromebooks & x86 tablets | [**Download x86_64 APK**](https://github.com/PardheevKomakula/SpotiPlay/releases/latest/download/app-x86_64-release.apk) |
 
 > [!TIP]
 > Not sure which one to pick? Almost all Android phones made in the last 7+ years use **`arm64-v8a`**. Only choose `armeabi-v7a` for older 32-bit devices.
@@ -92,7 +92,7 @@ SpotiPlay
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/YOUR_USERNAME/SpotiPlay.git
+   git clone https://github.com/PardheevKomakula/SpotiPlay.git
    cd SpotiPlay
    ```
 
