@@ -70,6 +70,34 @@
   } catch (e) {}
 
   // ─────────────────────────────────────────────────────────────────────────────
+  // 2b. FETCH AD-SLOT INTERCEPTION (Returns empty JSON instead of fallback ads)
+  // ─────────────────────────────────────────────────────────────────────────────
+  try {
+    if (pageWin && typeof pageWin.fetch === "function" && !pageWin.fetch.__spotiPlayWrapped) {
+      var origFetch = pageWin.fetch.bind(pageWin);
+      var wrappedFetch = function (input, init) {
+        try {
+          var urlStr = (typeof input === "string") ? input : (input && input.url) || "";
+          if (/\/ad-logic\/|\/ads\/|\/ad-breaks\/|gabo-receiver-service\.spotify\.com/i.test(urlStr)) {
+            if (typeof pageWin.Response === "function") {
+              return pageWin.Promise.resolve(
+                new pageWin.Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })
+              );
+            }
+          }
+        } catch (err) {}
+        return origFetch(input, init);
+      };
+      if (typeof exportFunction === "function" && pageWin !== window) {
+        pageWin.fetch = exportFunction(wrappedFetch, pageWin);
+      } else {
+        pageWin.fetch = wrappedFetch;
+      }
+      pageWin.fetch.__spotiPlayWrapped = true;
+    }
+  } catch (e) {}
+
+  // ─────────────────────────────────────────────────────────────────────────────
   // 3. NATIVE MESSAGING BRIDGE
   // ─────────────────────────────────────────────────────────────────────────────
   var api = (typeof browser !== "undefined" && browser.runtime) ? browser : chrome;
@@ -77,8 +105,9 @@
   function relayToNative(payload) {
     try {
       if (api && api.runtime) {
-        if (api.runtime.sendMessage)       api.runtime.sendMessage(payload);
-        if (api.runtime.sendNativeMessage) api.runtime.sendNativeMessage("com.project.lol", payload);
+        api.runtime.sendNativeMessage("com.project.lol", payload).catch(function () {
+          // The session delegate may be unavailable during navigation.
+        });
       }
     } catch (e) {}
   }
@@ -117,62 +146,37 @@
       REPEAT:     '[data-testid="control-button-repeat"]'
     };
 
-    if (action === "SPA_PLAY" && msgUrl) {
-      if (window.__spotiPlaySpaTimer) {
-        clearInterval(window.__spotiPlaySpaTimer);
-        window.__spotiPlaySpaTimer = null;
+    if (action === "CLICK_PLAY") {
+      if (window.__spotiPlayClickTimer) {
+        clearInterval(window.__spotiPlayClickTimer);
+        window.__spotiPlayClickTimer = null;
       }
-      try {
-        var targetUrl = new URL(msgUrl, "https://open.spotify.com");
-        var targetPath = targetUrl.pathname + targetUrl.search;
-        if (window.location.origin === "https://open.spotify.com") {
-          var alreadyThere = window.location.pathname === targetUrl.pathname;
-          if (!alreadyThere) {
-            try {
-              pageWin.history.pushState({}, "", targetPath);
-              pageWin.dispatchEvent(new pageWin.PopStateEvent("popstate"));
-            } catch (err) {
-              window.history.pushState({}, "", targetPath);
-              window.dispatchEvent(new PopStateEvent("popstate"));
-            }
-          }
-          var spaTries = 0;
-          var minWaitTicks = alreadyThere ? 0 : 2;
-          window.__spotiPlaySpaTimer = setInterval(function () {
-            spaTries++;
-            if (spaTries <= minWaitTicks) return;
-            var btn =
-              document.querySelector('[data-testid="action-bar-row"] [data-testid="play-button"]') ||
-              document.querySelector('main [data-testid="play-button"]');
-            if (btn) {
-              clearInterval(window.__spotiPlaySpaTimer);
-              window.__spotiPlaySpaTimer = null;
-              btn.click();
-            } else if (spaTries > 14) {
-              clearInterval(window.__spotiPlaySpaTimer);
-              window.__spotiPlaySpaTimer = null;
-              window.location.assign(msgUrl);
-            }
-          }, 160);
+      var tries = 0;
+      var clickCount = 0;
+      window.__spotiPlayClickTimer = setInterval(function () {
+        tries++;
+        var playPauseBtn = document.querySelector(sel.PLAY_PAUSE);
+        var aria = (playPauseBtn && playPauseBtn.getAttribute("aria-label") || "").toLowerCase();
+        var audioEl = document.querySelector("audio");
+        var isAlreadyPlaying = aria.indexOf("pause") !== -1 || (audioEl && !audioEl.paused && audioEl.currentTime > 0);
+        if (clickCount > 0 && isAlreadyPlaying) {
+          clearInterval(window.__spotiPlayClickTimer);
+          window.__spotiPlayClickTimer = null;
           return;
         }
-      } catch (e) {}
-      window.location.assign(msgUrl);
-      return;
-    }
-
-    if (action === "CLICK_PLAY") {
-      var tries = 0;
-      var timer = setInterval(function () {
-        tries++;
         var playActionBtn =
           document.querySelector('[data-testid="action-bar-row"] [data-testid="play-button"]') ||
           document.querySelector('main [data-testid="play-button"]');
-        if (playActionBtn) {
-          clearInterval(timer);
+        if (playActionBtn && (clickCount === 0 || tries % 3 === 0)) {
+          clickCount++;
           playActionBtn.click();
-        } else if (tries > 36) {
-          clearInterval(timer);
+          if (clickCount >= 4) {
+            clearInterval(window.__spotiPlayClickTimer);
+            window.__spotiPlayClickTimer = null;
+          }
+        } else if (tries > 60) {
+          clearInterval(window.__spotiPlayClickTimer);
+          window.__spotiPlayClickTimer = null;
         }
       }, 250);
       return;
@@ -370,28 +374,36 @@
     syncPlaybackStateOnly();
   }
 
+  var wasMutedByAd = false;
+
   function syncPlaybackStateOnly() {
 
-    // Non-destructive ad detection & auto-skip (and unmute when real track plays)
+    // Mute only while an ad is active, and restore only if we muted it (never override user mute/volume).
     var widget = document.querySelector('[data-testid="now-playing-widget"]');
-    var adBadge = widget ? widget.querySelector('[data-testid="context-item-info-ad"]') : null;
+    var msData = readPlaybackFromMediaSession();
+    var msTitle = (msData && msData.title || "").trim().toLowerCase();
+    var domTitle = (widget?.querySelector('[data-testid="context-item-info-title"]')?.textContent || "").trim().toLowerCase();
+    var adBadge = widget ? widget.querySelector('[data-testid="context-item-info-ad"], [data-testid="ad-slot"]') : null;
+    var isAdNow = !!adBadge || msTitle === "advertisement" || domTitle === "advertisement";
     var audioEl = document.querySelector("audio");
-    if (adBadge) {
+    if (isAdNow) {
       if (audioEl) {
-        audioEl.muted = true;
+        if (!audioEl.muted) {
+          audioEl.muted = true;
+          wasMutedByAd = true;
+        }
         if (isFinite(audioEl.duration) && audioEl.duration > 0) {
           audioEl.currentTime = Math.max(0, audioEl.duration - 0.3);
         }
       }
       var skipBtn = document.querySelector('[data-testid="control-button-skip-forward"]');
-      if (skipBtn) skipBtn.click();
+      if (skipBtn && !skipBtn.disabled) skipBtn.click();
       return;
-    } else if (audioEl) {
-      if (audioEl.muted) audioEl.muted = false;
-      if (audioEl.volume === 0) audioEl.volume = 1;
+    } else if (wasMutedByAd) {
+      if (audioEl) audioEl.muted = false;
+      wasMutedByAd = false;
     }
 
-    var msData   = readPlaybackFromMediaSession();
     var title    = (msData && msData.title) || "";
     var artist   = (msData && msData.artist) || "";
     var albumArt = (msData && msData.albumArt) || "";

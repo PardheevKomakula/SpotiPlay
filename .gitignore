@@ -22,6 +22,7 @@ Thumbs.db
 *.dex
 *.jks
 *.keystore
+keystore.properties
 
 # Logs & Crash dumps
 *.log

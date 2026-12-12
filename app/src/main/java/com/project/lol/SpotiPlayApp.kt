@@ -45,6 +45,9 @@ class SpotiPlayApp : Application() {
         @Volatile
         var portConnectedListener: ((WebExtension.Port) -> Unit)? = null
 
+        @Volatile
+        var extensionReadyListener: ((WebExtension) -> Unit)? = null
+
         val sharedMessageDelegate = object : WebExtension.MessageDelegate {
             override fun onConnect(port: WebExtension.Port) {
                 Log.d(TAG, "WebExtension native port connected")
@@ -148,16 +151,21 @@ class SpotiPlayApp : Application() {
                 activePort = null
             }
 
-            // Install the built-in WebExtension
+            // Ensure the built-in WebExtension is installed and bound before sessions load
             runtime.webExtensionController
-                .installBuiltIn("resource://android/assets/extension/")
+                .ensureBuiltIn("resource://android/assets/extension/", "spotiplay@project.lol")
                 .accept(
                     { ext ->
-                        builtInExtension = ext
-                        ext?.setMessageDelegate(sharedMessageDelegate, "com.project.lol")
-                        Log.d(TAG, "Built-in WebExtension installed & delegate bound")
+                        Handler(Looper.getMainLooper()).post {
+                            if (ext != null && runtime === geckoRuntime) {
+                                ext.setMessageDelegate(sharedMessageDelegate, "com.project.lol")
+                                builtInExtension = ext
+                                extensionReadyListener?.invoke(ext)
+                                extensionReadyListener = null
+                            }
+                        }
                     },
-                    { e -> Log.e(TAG, "Built-in WebExtension install failed", e) }
+                    { e -> Log.e(TAG, "Built-in WebExtension ensureBuiltIn failed", e) }
                 )
 
             geckoRuntime = runtime

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "SpotiPlay Desktop Spoof",
-  "version": "1.0",
+  "version": "1.1",
   "description": "Injects desktop environment spoofing and surgical ad filtering",
   "browser_specific_settings": {
     "gecko": {
@@ -19,7 +19,7 @@
       ],
       "js": ["spoof.js"],
       "run_at": "document_start",
-      "all_frames": true
+      "all_frames": false
     }
   ],
   "permissions": [

@@ -14,7 +14,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
-import coil.ImageLoader
+import coil.imageLoader
 import coil.request.ImageRequest
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -95,7 +95,11 @@ class MainActivity : ComponentActivity() {
 
     private var playbackService: PlaybackService? = null
     private var serviceBound   = false
-    private var lastArtUrl: String = ""
+    private var lastArtUrl = ""
+    private var metadataTrack: Pair<String, String>? = null
+    private var artworkGeneration = 0L
+    private var switchingAccount by mutableStateOf(false)
+    private var switchError by mutableStateOf(false)
     private var geckoViewRef: GeckoView? = null
     private var canGoBackState = false
 
@@ -159,9 +163,16 @@ class MainActivity : ComponentActivity() {
         isInitialLoading.value = !loggedInSaved && SpotiPlayApp.mainSession == null
 
         SpotiPlayApp.messageListener       = { message -> handleExtensionMessage(message) }
-        SpotiPlayApp.portConnectedListener = { pushSavedSettingsToExtension()             }
+        SpotiPlayApp.portConnectedListener = {
+            pushSavedSettingsToExtension()
+            SpotifyEngine.triggerClickPlayIfPending()
+        }
 
-        initMainGeckoSession(loggedInSaved)
+        if (prefs.getBoolean("switch_account_pending", false)) {
+            switchAccount()
+        } else {
+            initMainGeckoSession(loggedInSaved)
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -186,17 +197,7 @@ class MainActivity : ComponentActivity() {
                     moveTaskToBack(true)
                     return
                 }
-                val port = SpotiPlayApp.activePort
-                if (port != null) {
-                    runCatching {
-                        port.postMessage(JSONObject().apply {
-                            put("type", "control")
-                            put("action", "BACK_OR_HOME")
-                        })
-                    }.onFailure {
-                        if (canGoBackState) SpotiPlayApp.mainSession?.goBack() else moveTaskToBack(true)
-                    }
-                } else if (canGoBackState) {
+                if (canGoBackState) {
                     SpotiPlayApp.mainSession?.goBack()
                 } else {
                     moveTaskToBack(true)
@@ -262,18 +263,28 @@ class MainActivity : ComponentActivity() {
 
         val session = GeckoSession(sessionSettings)
         attachSessionDelegates(session, runtime)
+        session.open(runtime)
+        session.setActive(true)
+        SpotiPlayApp.mainSession = session
 
-        SpotiPlayApp.builtInExtension?.let { ext ->
+        val initialTarget = if (hasLoggedInBefore) HOME_URL else LOGIN_URL
+        val ext = SpotiPlayApp.builtInExtension
+        if (ext != null) {
             session.webExtensionController.setMessageDelegate(
                 ext, SpotiPlayApp.sharedMessageDelegate, "com.project.lol"
             )
+            session.loadUri(SpotifyEngine.pendingAutoPlayUrl ?: initialTarget)
+        } else {
+            // Defer initial navigation until WebExtension delegate binds (~50-150ms) so early tokens/hashes aren't missed
+            SpotiPlayApp.extensionReadyListener = { readyExt ->
+                runOnUiThread {
+                    session.webExtensionController.setMessageDelegate(
+                        readyExt, SpotiPlayApp.sharedMessageDelegate, "com.project.lol"
+                    )
+                    session.loadUri(SpotifyEngine.pendingAutoPlayUrl ?: initialTarget)
+                }
+            }
         }
-
-        session.open(runtime)
-        session.setActive(true)
-        // First-time users go directly to Spotify's Login page; returning users load open.spotify.com headlessly
-        session.loadUri(if (hasLoggedInBefore) HOME_URL else LOGIN_URL)
-        SpotiPlayApp.mainSession = session
     }
 
     private fun attachSessionDelegates(session: GeckoSession, runtime: org.mozilla.geckoview.GeckoRuntime) {
@@ -315,6 +326,7 @@ class MainActivity : ComponentActivity() {
                         isInitialLoading.value = false
                     }
                     SpotifyEngine.markEngineReady(true)
+                    SpotifyEngine.triggerClickPlayIfPending()
                 }
 
                 override fun onCrash(session: GeckoSession) {
@@ -372,16 +384,15 @@ class MainActivity : ComponentActivity() {
                     val title  = meta.title  ?: return
                     val artist = meta.artist ?: ""
                     SpotifyEngine.onGeckoMetadata(title, artist)
-                    val artwork = meta.artwork
-                    if (artwork != null) {
-                        playbackService?.updateMetadata(title, artist, null)
-                        artwork.getBitmap(512).accept(
-                            { bmp -> playbackService?.updateMetadata(title, artist, bmp) },
-                            { playbackService?.updateMetadata(title, artist, null) }
-                        )
-                    } else {
-                        playbackService?.updateMetadata(title, artist, null)
-                    }
+                    val generation = publishTrack(title, artist)
+                    meta.artwork?.getBitmap(512)?.accept(
+                        { bmp -> runOnUiThread {
+                            if (generation == artworkGeneration && !isDestroyed && bmp != null) {
+                                playbackService?.updateMetadata(title, artist, bmp)
+                            }
+                        } },
+                        { Log.d("SpotiPlay", "Gecko artwork unavailable") }
+                    )
                 }
 
                 override fun onPositionState(
@@ -453,7 +464,19 @@ class MainActivity : ComponentActivity() {
 
     // ─────────────────────────────────────────────────────────────────────────
 
+    private fun publishTrack(title: String, artist: String, durationMs: Long = 0L): Long {
+        val track = title to artist
+        if (track != metadataTrack) {
+            artworkGeneration++
+            metadataTrack = track
+            lastArtUrl = ""
+        }
+        playbackService?.updateMetadata(title, artist, null, durationMs)
+        return artworkGeneration
+    }
+
     private fun handleExtensionMessage(message: Any) {
+        if (switchingAccount || switchError || isDestroyed) return
         val json = when (message) {
             is JSONObject -> message
             is String     -> runCatching { JSONObject(message) }.getOrNull()
@@ -461,16 +484,6 @@ class MainActivity : ComponentActivity() {
         } ?: return
 
         val msgType = json.optString("type")
-        if (msgType == "back-unhandled") {
-            runOnUiThread {
-                if (canGoBackState) {
-                    SpotiPlayApp.mainSession?.goBack()
-                } else {
-                    moveTaskToBack(true)
-                }
-            }
-            return
-        }
 
         SpotifyEngine.onExtensionMessage(json)
         if (msgType == "user-profile" || msgType == "auth-tokens") {
@@ -485,7 +498,7 @@ class MainActivity : ComponentActivity() {
             val positionMs = json.optLong("positionMs", 0L)
             val durationMs = json.optLong("durationMs", 0L)
 
-            if (isPlaying) {
+            if (isPlaying && playbackService?.isCurrentlyPlaying() != true) {
                 ContextCompat.startForegroundService(
                     this, Intent(this, PlaybackService::class.java)
                 )
@@ -496,6 +509,7 @@ class MainActivity : ComponentActivity() {
             // Still update if GeckoMediaSession hasn't populated metadata yet.
             playbackService?.updatePlaybackState(isPlaying, positionMs)
 
+            val generation = publishTrack(title, artist, durationMs)
             if (artUrl.isNotBlank() && artUrl != lastArtUrl) {
                 lastArtUrl = artUrl
                 lifecycleScope.launch {
@@ -504,15 +518,68 @@ class MainActivity : ComponentActivity() {
                             .data(artUrl)
                             .allowHardware(false)
                             .build()
-                        val res = ImageLoader(this@MainActivity).execute(req)
+                        val res = imageLoader.execute(req)
                         (res.drawable as? BitmapDrawable)?.bitmap
                     }.getOrNull()
-                    playbackService?.updateMetadata(title, artist, bmp, durationMs)
+                    if (generation == artworkGeneration && lastArtUrl == artUrl && bmp != null) {
+                        playbackService?.updateMetadata(title, artist, bmp, durationMs)
+                    }
                 }
-            } else {
-                playbackService?.updateMetadata(title, artist, null, durationMs)
             }
         }
+    }
+
+    private fun switchAccount() {
+        if (switchingAccount) return
+        switchError = false
+        switchingAccount = true
+        val prefs = getSharedPreferences("spotiplay_prefs", MODE_PRIVATE)
+        prefs.edit().putBoolean("switch_account_pending", true).apply()
+        artworkGeneration++
+        metadataTrack = null
+        lastArtUrl = ""
+        sendToExtension(JSONObject().put("type", "clear-account"))
+        geckoViewRef?.releaseSession()
+        popupSessionState.value?.close()
+        popupSessionState.value = null
+        SpotiPlayApp.extensionReadyListener = null
+        SpotiPlayApp.mainSession?.close()
+        SpotiPlayApp.mainSession = null
+        SpotifyEngine.geckoMediaSession = null
+        SpotifyEngine.clearSessionCache(this)
+        com.project.lol.data.SpotifyRepository.clearAllCache(this)
+        hasSavedSession.value = false
+        forceClassicWeb.value = false
+        nativeBackStack.clear()
+        nativeBackStack.add(AppRoute.Home)
+        fullPlayerOpenState.value = false
+        playbackService?.resetPlayback()
+        stopService(Intent(this, PlaybackService::class.java))
+
+        val clear = SpotiPlayApp.getOrCreateRuntime(this)?.storageController
+            ?.clearData(StorageController.ClearFlags.ALL)
+        if (clear == null) {
+            switchingAccount = false
+            switchError = true
+            return
+        }
+        clear.accept({
+            runOnUiThread {
+                if (!isDestroyed) {
+                    prefs.edit().remove("switch_account_pending").apply()
+                    switchingAccount = false
+                    initMainGeckoSession(false)
+                    SpotiPlayApp.mainSession?.let { geckoViewRef?.setSession(it) }
+                }
+            }
+        }, {
+            runOnUiThread {
+                if (!isDestroyed) {
+                    switchingAccount = false
+                    switchError = true
+                }
+            }
+        })
     }
 
     private fun pushSavedSettingsToExtension() {
@@ -689,6 +756,21 @@ class MainActivity : ComponentActivity() {
             }
 
             // ── Settings Bottom Sheet ────────────────────────────────────────
+            if (switchingAccount || switchError) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = {},
+                    title = { Text(if (switchError) "Couldn’t finish signing out" else "Signing out") },
+                    text = { Text(if (switchError) "Retry to clear the previous account before signing in." else "Clearing the previous account’s session…") },
+                    confirmButton = {
+                        if (switchError) {
+                            androidx.compose.material3.TextButton(onClick = { switchAccount() }) { Text("Retry") }
+                        } else {
+                            CircularProgressIndicator()
+                        }
+                    }
+                )
+            }
+
             if (showSettingsSheet) {
                 val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
                 ModalBottomSheet(
@@ -763,12 +845,12 @@ class MainActivity : ComponentActivity() {
 
                         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
                         OutlinedButton(
-                            onClick  = { context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:${context.packageName}") }) },
+                            onClick = { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Rounded.BatteryChargingFull, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(if (pm.isIgnoringBatteryOptimizations(context.packageName)) "Battery: Unrestricted ✓" else "Allow Unrestricted Background Audio")
+                            Text(if (pm.isIgnoringBatteryOptimizations(context.packageName)) "Battery unrestricted" else "Open app battery settings")
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
@@ -800,15 +882,8 @@ class MainActivity : ComponentActivity() {
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedButton(
                             onClick = {
-                                SpotifyEngine.clearSessionCache(context)
-                                com.project.lol.data.SpotifyRepository.clearAllCache(context)
-                                hasSavedSession.value = false
-                                forceClassicWeb.value = false
-                                SpotiPlayApp.getOrCreateRuntime(context)
-                                    ?.storageController
-                                    ?.clearData(StorageController.ClearFlags.ALL)
-                                SpotiPlayApp.mainSession?.loadUri(LOGIN_URL)
                                 showSettingsSheet = false
+                                switchAccount()
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -823,6 +898,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        artworkGeneration++
         if (serviceBound) {
             unbindService(serviceConnection)
             serviceBound = false

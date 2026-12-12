@@ -150,10 +150,11 @@ fun NativeSpotifyShell(
     var homeError by remember { mutableStateOf<String?>(null) }
     var libraryData by remember { mutableStateOf(LibraryData()) }
     var libraryLoading by remember { mutableStateOf(false) }
+    var libraryError by remember { mutableStateOf<String?>(null) }
 
-    // Apply live scraped Home shelves from headless GeckoView immediately and cache them
+    // Apply live scraped Home shelves from headless GeckoView only if we don't already have fuller Pathfinder shelves
     LaunchedEffect(scrapedHome) {
-        if (scrapedHome.isNotEmpty()) {
+        if (scrapedHome.isNotEmpty() && (homeSections.isEmpty() || scrapedHome.size >= homeSections.size)) {
             homeSections = scrapedHome
             homeError = null
             homeLoading = false
@@ -179,11 +180,15 @@ fun NativeSpotifyShell(
 
     LaunchedEffect(auth.accessToken, hashVersion, scrapedLibrary) {
         if (auth.hasValidTokens) {
-            if (libraryData.playlists.isEmpty() && libraryData.likedSongs.isEmpty()) {
-                libraryLoading = true
+            if (libraryData.playlists.isNotEmpty() || libraryData.likedSongs.isNotEmpty()) {
+                return@LaunchedEffect
             }
+            libraryLoading = true
             val freshLib = SpotifyRepository.fetchLibrary()
             libraryData = freshLib
+            libraryError = if (freshLib.playlists.isEmpty() && freshLib.albums.isEmpty() && freshLib.artists.isEmpty()) {
+                SpotifyRepository.lastLibraryError
+            } else null
             libraryLoading = false
         } else if (scrapedLibrary.playlists.isNotEmpty() || scrapedLibrary.albums.isNotEmpty() || scrapedLibrary.artists.isNotEmpty()) {
             libraryData = scrapedLibrary
@@ -237,7 +242,7 @@ fun NativeSpotifyShell(
                     )
 
                     AppRoute.Search -> SearchScreen(
-                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl) },
+                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl, it.name, it.artist, it.imageUrl) },
                         onOpenPlaylist = { onNavigate(AppRoute.PlaylistDetail(it.id, it.name)) },
                         onOpenAlbum = { onNavigate(AppRoute.AlbumDetail(it.id, it.name)) },
                         onOpenArtist = { onNavigate(AppRoute.ArtistDetail(it.id, it.name)) }
@@ -246,14 +251,19 @@ fun NativeSpotifyShell(
                     AppRoute.Library -> LibraryScreen(
                         data = libraryData,
                         isLoading = libraryLoading,
+                        errorText = libraryError,
                         onRefresh = {
                             scope.launch {
                                 libraryLoading = true
-                                libraryData = SpotifyRepository.fetchLibrary()
+                                val freshLib = SpotifyRepository.fetchLibrary()
+                                libraryData = freshLib
+                                libraryError = if (freshLib.playlists.isEmpty() && freshLib.albums.isEmpty() && freshLib.artists.isEmpty()) {
+                                    SpotifyRepository.lastLibraryError
+                                } else null
                                 libraryLoading = false
                             }
                         },
-                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl) },
+                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl, it.name, it.artist, it.imageUrl) },
                         onOpenPlaylist = { onNavigate(AppRoute.PlaylistDetail(it.id, it.name)) },
                         onOpenAlbum = { onNavigate(AppRoute.AlbumDetail(it.id, it.name)) },
                         onOpenArtist = { onNavigate(AppRoute.ArtistDetail(it.id, it.name)) }
@@ -263,7 +273,7 @@ fun NativeSpotifyShell(
                         playlistId = currentRoute.id,
                         titleHint = currentRoute.titleHint,
                         onBack = onBack,
-                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl) },
+                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl, it.name, it.artist, it.imageUrl) },
                         onPlayPlaylist = { SpotifyEngine.playUrl("https://open.spotify.com/playlist/${currentRoute.id}") }
                     )
 
@@ -271,7 +281,7 @@ fun NativeSpotifyShell(
                         albumId = currentRoute.id,
                         titleHint = currentRoute.titleHint,
                         onBack = onBack,
-                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl) },
+                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl, it.name, it.artist, it.imageUrl) },
                         onPlayAlbum = { SpotifyEngine.playUrl("https://open.spotify.com/album/${currentRoute.id}") }
                     )
 
@@ -279,7 +289,7 @@ fun NativeSpotifyShell(
                         artistId = currentRoute.id,
                         nameHint = currentRoute.nameHint,
                         onBack = onBack,
-                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl) }
+                        onPlayTrack = { SpotifyEngine.playUrl(it.webUrl, it.name, it.artist, it.imageUrl) }
                     )
                 }
             }
@@ -421,14 +431,14 @@ private fun HomeScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = if (errorText != null) "Session / API Notice" else "Sign in to load your Spotify Home",
+                            text = "Couldn’t load Home",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = errorText ?: "Open Classic Web view to sign in or refresh your Spotify session.",
+                            text = errorText,
                             color = SpotifySubtext,
                             fontSize = 12.5.sp
                         )
@@ -859,6 +869,7 @@ private fun SearchScreen(
 private fun LibraryScreen(
     data: LibraryData,
     isLoading: Boolean,
+    errorText: String? = null,
     onRefresh: () -> Unit,
     onPlayTrack: (SpotifyTrack) -> Unit,
     onOpenPlaylist: (SpotifyPlaylist) -> Unit,
@@ -901,6 +912,37 @@ private fun LibraryScreen(
         }
 
         Spacer(modifier = Modifier.height(8.dp))
+
+        if (!isLoading && errorText != null && data.playlists.isEmpty() && data.albums.isEmpty() && data.artists.isEmpty()) {
+            Surface(
+                color = SpotifyCard,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Library notice: $errorText",
+                        color = SpotifySubtext,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Retry",
+                        color = SpotifyGreen,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp,
+                        modifier = Modifier.clickable(onClick = onRefresh)
+                    )
+                }
+            }
+        }
 
         if (isLoading && data.playlists.isEmpty() && data.likedSongs.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -945,9 +987,14 @@ private fun LibraryScreen(
                             }
                         }
                         items(data.playlists, key = { "lib_pl_${it.id}" }) { pl ->
+                            val sub = when {
+                                pl.trackCount > 0 -> "Playlist • ${pl.trackCount} tracks"
+                                pl.owner.isNotBlank() -> "Playlist • ${pl.owner}"
+                                else -> "Playlist"
+                            }
                             SimpleEntityRow(
                                 title = pl.name,
-                                subtitle = "Playlist • ${pl.trackCount} tracks",
+                                subtitle = sub,
                                 imageUrl = pl.imageUrl,
                                 onClick = { onOpenPlaylist(pl) }
                             )
@@ -991,10 +1038,24 @@ private fun PlaylistDetailScreen(
     var details by remember(playlistId) { mutableStateOf<PlaylistDetails?>(null) }
     var loading by remember(playlistId) { mutableStateOf(true) }
 
-    LaunchedEffect(playlistId) {
+    var attempt by remember(playlistId) { mutableStateOf(0) }
+    LaunchedEffect(playlistId, attempt) {
         loading = true
         details = SpotifyRepository.fetchPlaylistDetails(playlistId)
         loading = false
+    }
+
+    if (!loading && details == null) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("Couldn’t load this playlist.", color = Color.White)
+            Button(onClick = { attempt++ }) { Text("Retry") }
+            androidx.compose.material3.TextButton(onClick = onBack) { Text("Go back") }
+        }
+        return
     }
 
     DetailScaffold(
@@ -1147,7 +1208,7 @@ private fun DetailScaffold(
                 }
             }
         } else {
-            items(tracks, key = { "dt_${it.id}_${it.uri}" }) { track ->
+            items(tracks) { track ->
                 TrackRow(track = track, onClick = { onPlayTrack(track) })
             }
         }
@@ -1329,13 +1390,11 @@ private fun FullScreenPlayerSheet(
     var dragRatio by remember { mutableFloatStateOf(0f) }
     var showLyrics by remember { mutableStateOf(false) }
     var lyricsText by remember(state.title, state.artist) { mutableStateOf<String?>(null) }
-    var lyricsLoading by remember(state.title, state.artist) { mutableStateOf(false) }
+    val lyricsLoading = showLyrics && lyricsText == null
 
     LaunchedEffect(showLyrics, state.title, state.artist) {
-        if (showLyrics && lyricsText == null && !lyricsLoading) {
-            lyricsLoading = true
+        if (showLyrics && lyricsText == null) {
             lyricsText = SpotifyRepository.fetchLyrics(state.title, state.artist) ?: "No lyrics found for this track."
-            lyricsLoading = false
         }
     }
 

@@ -12,10 +12,12 @@
   var BALANCED_BLOCKS = [
     "adeventtracker.spotify.com",
     "analytics.spotify.com",
+    "gabo-receiver-service.spotify.com",
     "doubleclick.net",
     "googlesyndication.com",
     "/ad-logic/",
-    "/ads/v1/",
+    "/ads/",
+    "/ad-breaks/",
     "googleadservices.com"
   ];
   var STRICT_EXTRA_BLOCKS = [
@@ -33,9 +35,7 @@
     api.webRequest.onBeforeRequest.addListener(
       function (details) {
         var url = (details.url || "").toLowerCase();
-        for (var i = 0; i < ALLOW_HOSTS.length; i++) {
-          if (url.indexOf(ALLOW_HOSTS[i]) !== -1) return { cancel: false };
-        }
+        // Check ad & tracker blocks FIRST (before ALLOW_HOSTS like spclient.wg.spotify.com)
         for (var j = 0; j < BALANCED_BLOCKS.length; j++) {
           if (url.indexOf(BALANCED_BLOCKS[j]) !== -1) return { cancel: true };
         }
@@ -43,6 +43,9 @@
           for (var k = 0; k < STRICT_EXTRA_BLOCKS.length; k++) {
             if (url.indexOf(STRICT_EXTRA_BLOCKS[k]) !== -1) return { cancel: true };
           }
+        }
+        for (var i = 0; i < ALLOW_HOSTS.length; i++) {
+          if (url.indexOf(ALLOW_HOSTS[i]) !== -1) return { cancel: false };
         }
         return { cancel: false };
       },
@@ -149,14 +152,22 @@
       nativePort = api.runtime.connectNative("com.project.lol");
       nativePort.onMessage.addListener(function (msg) {
         if (!msg) return;
+        if (msg.type === "clear-account") {
+          lastAccessToken = "";
+          lastClientToken = "";
+          lastAppVersion = "";
+          return;
+        }
         if (msg.type === "settings" && msg.filterMode) {
           filterMode = msg.filterMode;
         }
         if (api.tabs && api.tabs.query) {
-          api.tabs.query({ url: "*://open.spotify.com/*" }, function (tabs) {
-            (tabs || []).forEach(function (tab) {
-              api.tabs.sendMessage(tab.id, msg);
-            });
+          api.tabs.query({ url: "*://open.spotify.com/*" }).then(function (tabs) {
+            return Promise.all(tabs.map(function (tab) {
+              return api.tabs.sendMessage(tab.id, msg, { frameId: 0 });
+            }));
+          }).catch(function () {
+            // Tabs can close between lookup and delivery.
           });
         }
       });
@@ -170,15 +181,4 @@
   }
 
   ensureNativePort();
-
-  if (api && api.runtime && api.runtime.onMessage) {
-    api.runtime.onMessage.addListener(function (msg) {
-      ensureNativePort();
-      if (nativePort) {
-        try {
-          nativePort.postMessage(msg);
-        } catch (e) {}
-      }
-    });
-  }
 })();

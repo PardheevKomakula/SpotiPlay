@@ -34,7 +34,7 @@ Visit the official **SpotiPlay Download Website** to get the right APK for your 
 | **🎨 Native Material 3 UI** | Smooth, dark Spotify-style Jetpack Compose interface — Home shelves, Search with filters & history, Library (Liked Songs, Playlists, Albums, Artists), and Album/Artist/Playlist detail screens. |
 | **⚡ Pathfinder GraphQL Engine** | Uses Spotify's internal Pathfinder GraphQL (`home`, `searchDesktop`, `libraryV3`, `fetchLibraryTracks`, `fetchPlaylist`, `getAlbum`, `queryArtistOverview`) with automatic `/v1/` REST fallback and `HTTP 401` token refresh retry. |
 | **🎧 Headless GeckoView Audio** | Streams directly through a `1dp` headless GeckoView session with Widevine L3 DRM support and built-in ad-tracker blocking (`background.js` + `spoof.js`). |
-| **🚀 Fast Song Switching** | Tries Spotify Connect (`PUT /me/player/play`) first, then in-page SPA routing (`SPA_PLAY`) to avoid full web-page reloads, falling back to `loadUri` only when needed. |
+| **🚀 Song Switching** | Tries Spotify Connect first. If playback cannot start through Connect, the embedded player opens the song page and starts playback there. |
 | **🎤 Full Player & Lyrics** | Swipe left/right on the mini-player to skip tracks, full-screen player with seek bar, shuffle/repeat, and live lyrics fetched from [**LRCLIB**](https://lrclib.net/). |
 | **🔔 Background & Lock-Screen** | Foreground `MediaBrowserServiceCompat` + `MediaSessionCompat` controls with Coil-cached notification artwork. |
 | **❄️ Instant Cold Starts** | Caches profile, Home shelves, and search history locally so the app opens straight into your content while the background engine refreshes. |
@@ -92,14 +92,16 @@ SpotiPlay
    cd SpotiPlay
    ```
 
-2. **Open in Android Studio** (or ensure `local.properties` points to your Android SDK with JDK 17/21).
+2. **Open in Android Studio** or set `JAVA_HOME` to JDK 17 or 21 and configure your Android SDK in `local.properties`.
 
 3. **Build & install Debug APK**
    ```powershell
    .\gradlew.bat installDebug
    ```
 
-4. **Build minified Release APKs** (outputs `arm64-v8a`, `armeabi-v7a`, and `x86_64` split APKs in `app/build/outputs/apk/release/`)
+4. **Build release APKs.** To sign the APKs, configure `SPOTIPLAY_KEYSTORE` (keystore path), `SPOTIPLAY_STORE_PASSWORD`, `SPOTIPLAY_KEY_ALIAS`, and `SPOTIPLAY_KEY_PASSWORD` in your local environment or CI secret store. With all four unset, Gradle produces unsigned APKs for verification. Partial configuration fails the build. Keep the release key and its backup private. Changing the signing certificate affects updates for existing installations.
+
+   The three ABI-specific APKs are written to `app/build/outputs/apk/release/`.
    ```powershell
    .\gradlew.bat assembleRelease
    ```

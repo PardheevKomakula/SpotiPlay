@@ -4,12 +4,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -35,6 +40,32 @@ class PlaybackService : MediaBrowserServiceCompat() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var isForegroundStarted = false
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
+    private var noisyReceiverRegistered = false
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (isPlaying) {
+                    onMediaAction?.invoke("PAUSE")
+                }
+                if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                    hasAudioFocus = false
+                }
+            }
+        }
+    }
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && isPlaying) {
+                onMediaAction?.invoke("PAUSE")
+            }
+        }
+    }
 
     private var isPlaying = false
     private var currentTitle    = "SpotiPlay"
@@ -62,9 +93,14 @@ class PlaybackService : MediaBrowserServiceCompat() {
 
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         fallbackCover = createFallbackArtwork()
         createNotificationChannel()
         setupMediaSession()
+        runCatching {
+            registerReceiver(becomingNoisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+            noisyReceiverRegistered = true
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -153,7 +189,12 @@ class PlaybackService : MediaBrowserServiceCompat() {
      * Called from MainActivity when new track metadata arrives (title, artist, art, duration).
      * Fires immediately — art bitmap may be null on first call; updates again when art loads.
      */
-    fun updateMetadata(title: String, artist: String, bitmap: Bitmap?, durationMs: Long = currentDurationMs) {
+    fun updateMetadata(title: String, artist: String, bitmap: Bitmap?, durationMs: Long = 0L) {
+        if (title.ifBlank { "SpotiPlay" } != currentTitle || artist.ifBlank { "Spotify" } != currentArtist) {
+            currentCover = null
+            currentPositionMs = 0L
+            currentDurationMs = 0L
+        }
         currentTitle  = title.ifBlank  { "SpotiPlay" }
         currentArtist = artist.ifBlank { "Spotify"   }
         if (bitmap != null) currentCover = bitmap
@@ -169,6 +210,22 @@ class PlaybackService : MediaBrowserServiceCompat() {
             .build()
         mediaSession.setMetadata(metadata)
         postNotification()
+    }
+
+    fun resetPlayback() {
+        releaseLocks()
+        isPlaying = false
+        currentTitle = "SpotiPlay"
+        currentArtist = "Spotify"
+        currentCover = null
+        currentDurationMs = 0L
+        currentPositionMs = 0L
+        mediaSession.setMetadata(null)
+        mediaSession.setPlaybackState(null)
+        mediaSession.isActive = false
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
+        isForegroundStarted = false
     }
 
     fun isCurrentlyPlaying(): Boolean = isPlaying
@@ -214,6 +271,7 @@ class PlaybackService : MediaBrowserServiceCompat() {
 
         if (playing) {
             ensureForeground()
+            requestAudioFocus()
             acquireLocks()
         } else {
             releaseLocks()
@@ -276,13 +334,35 @@ class PlaybackService : MediaBrowserServiceCompat() {
         return bmp
     }
 
+    private fun requestAudioFocus() {
+        if (hasAudioFocus) return
+        val am = audioManager ?: return
+        val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener(audioFocusListener)
+            .build()
+            .also { audioFocusRequest = it }
+        val res = am.requestAudioFocus(req)
+        hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+    }
+
+    private fun abandonAudioFocus() {
+        if (!hasAudioFocus) return
+        audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        hasAudioFocus = false
+    }
+
     private fun acquireLocks() {
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            // No timeout — released explicitly when playback pauses
             @Suppress("DEPRECATION")
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SpotiPlay:WakeLock").apply {
-                acquire()
+                acquire(3 * 60 * 60 * 1000L)
             }
         }
         if (wifiLock == null) {
@@ -300,6 +380,7 @@ class PlaybackService : MediaBrowserServiceCompat() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        abandonAudioFocus()
         releaseLocks()
         mediaSession.isActive = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -310,6 +391,11 @@ class PlaybackService : MediaBrowserServiceCompat() {
     }
 
     override fun onDestroy() {
+        if (noisyReceiverRegistered) {
+            runCatching { unregisterReceiver(becomingNoisyReceiver) }
+            noisyReceiverRegistered = false
+        }
+        abandonAudioFocus()
         releaseLocks()
         mediaSession.release()
         isForegroundStarted = false

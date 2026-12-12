@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -30,6 +32,31 @@ android {
         buildConfig = true
     }
 
+    val keystoreProps = Properties().apply {
+        val propsFile = rootProject.file("keystore.properties")
+        if (propsFile.exists()) propsFile.inputStream().use { load(it) }
+    }
+    val releaseStore = providers.environmentVariable("SPOTIPLAY_KEYSTORE").orNull
+        ?: keystoreProps.getProperty("storeFile")
+    val releaseStorePassword = providers.environmentVariable("SPOTIPLAY_STORE_PASSWORD").orNull
+        ?: keystoreProps.getProperty("storePassword")
+    val releaseAlias = providers.environmentVariable("SPOTIPLAY_KEY_ALIAS").orNull
+        ?: keystoreProps.getProperty("keyAlias")
+    val releaseKeyPassword = providers.environmentVariable("SPOTIPLAY_KEY_PASSWORD").orNull
+        ?: keystoreProps.getProperty("keyPassword")
+    val signingValues = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword)
+    if (signingValues.any { it != null }) {
+        require(signingValues.all { !it.isNullOrBlank() }) {
+            "Incomplete SpotiPlay release signing configuration. See README.md."
+        }
+        signingConfigs.create("production") {
+            storeFile = rootProject.file(requireNotNull(releaseStore))
+            storePassword = releaseStorePassword
+            keyAlias = releaseAlias
+            keyPassword = releaseKeyPassword
+        }
+    }
+
     buildTypes {
         debug {
             isDebuggable = true
@@ -37,6 +64,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = signingConfigs.findByName("production")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -59,9 +87,10 @@ android {
     }
 }
 
-// Removed explicit jvmToolchain to inherit gradle.properties java.home (JDK 21)
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.material)

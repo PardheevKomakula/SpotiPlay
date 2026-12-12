@@ -96,6 +96,24 @@ object SpotifyEngine {
         val token = prefs.getString("cached_access_token", null)
         val clientTok = prefs.getString("cached_client_token", null)
         val expiresAt = prefs.getLong("cached_token_expires_at", 0L)
+        prefs.getString("cached_pf_hashes", null)?.let { jsonStr ->
+            runCatching {
+                val obj = JSONObject(jsonStr)
+                obj.keys().forEach { k ->
+                    val v = obj.optString(k)
+                    if (v.isNotBlank()) pathfinderHashes[k] = v
+                }
+            }
+        }
+        prefs.getString("cached_pf_vars", null)?.let { jsonStr ->
+            runCatching {
+                val obj = JSONObject(jsonStr)
+                obj.keys().forEach { k ->
+                    val v = obj.optString(k)
+                    if (v.isNotBlank()) pathfinderVariables[k] = v
+                }
+            }
+        }
         if (!name.isNullOrBlank() && _userProfile.value == null) {
             _userProfile.value = SpotifyUserProfile(
                 id = name,
@@ -128,10 +146,22 @@ object SpotifyEngine {
         if (_authState.value.tokenExpiresAtMs > 0L) {
             prefs.putLong("cached_token_expires_at", _authState.value.tokenExpiresAtMs)
         }
+        if (pathfinderHashes.isNotEmpty()) {
+            val hObj = JSONObject()
+            pathfinderHashes.forEach { (k, v) -> hObj.put(k, v) }
+            prefs.putString("cached_pf_hashes", hObj.toString())
+        }
+        if (pathfinderVariables.isNotEmpty()) {
+            val vObj = JSONObject()
+            pathfinderVariables.forEach { (k, v) -> vObj.put(k, v) }
+            prefs.putString("cached_pf_vars", vObj.toString())
+        }
         prefs.apply()
     }
 
     fun clearSessionCache(context: Context) {
+        playJob?.cancel()
+        pathfinderVariables.clear()
         context.getSharedPreferences("spotiplay_prefs", Context.MODE_PRIVATE)
             .edit()
             .remove("has_logged_in")
@@ -140,6 +170,8 @@ object SpotifyEngine {
             .remove("cached_access_token")
             .remove("cached_client_token")
             .remove("cached_token_expires_at")
+            .remove("cached_pf_hashes")
+            .remove("cached_pf_vars")
             .apply()
         _userProfile.value = null
         _scrapedHomeSections.value = emptyList()
@@ -154,6 +186,9 @@ object SpotifyEngine {
         put("searchDesktop", "0dff51c99e552b992377a2a6f40d213dc42b62db86ca0bcf16cf3934aec1aae6")
         put("libraryV3", "973e511ca44261fda7eebac8b653155e7caee3675abb4fb110cc1b8c78b091c3")
         put("fetchLibraryTracks", "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240")
+        put("fetchPlaylist", "7982b11e21535cd2594badc40030b745671b61a1fa66766e569d45e6364f3422")
+        put("getAlbum", "b9bfabef66ed756e5e13f68a942deb60bd4125ec1f1be8cc42769dc0259b4b10")
+        put("queryArtistOverview", "ae0e2958a4ab645b35ca19ac04d0495ae12d9c5d7b7286217674801a9aab281a")
     }
 
     val pathfinderVariables = ConcurrentHashMap<String, String>()
@@ -217,7 +252,8 @@ object SpotifyEngine {
                     if (varsJson.isNotBlank()) {
                         pathfinderVariables[op] = varsJson
                     }
-                    if (endpoint.startsWith("https://")) {
+                    if (endpoint == "https://api-partner.spotify.com/pathfinder/v1/query" ||
+                        endpoint == "https://api-partner.spotify.com/pathfinder/v2/query") {
                         pathfinderEndpoint = endpoint
                     }
                     _hashVersion.value++
@@ -445,10 +481,25 @@ object SpotifyEngine {
     /**
      * Plays a Spotify track/album/playlist URL using:
      * 1) Spotify Connect (`PUT /me/player/play`) for near-instant switching on Premium,
-     * 2) In-page SPA routing (`SPA_PLAY`) via WebExtension (avoids full 3-5s page reload),
-     * 3) Full `loadUri` fallback if the web player isn't on open.spotify.com yet.
+     * 2) Reliable `loadUri(webUrl)` + `CLICK_PLAY` on Free accounts or fallback
+     *    (also breaks cleanly out of paused ads or stale background WebExtension ports).
      */
-    fun playUrl(webUrl: String) {
+    fun playUrl(
+        webUrl: String,
+        titleHint: String = "",
+        artistHint: String = "",
+        imageUrlHint: String = ""
+    ) {
+        if (titleHint.isNotBlank()) {
+            _playbackState.update {
+                it.copy(
+                    title = titleHint,
+                    artist = artistHint.ifBlank { it.artist },
+                    albumArtUrl = imageUrlHint.ifBlank { it.albumArtUrl },
+                    isAd = false
+                )
+            }
+        }
         playJob?.cancel()
         playJob = engineScope.launch {
             val uri = webUrlToSpotifyUri(webUrl)
@@ -456,37 +507,31 @@ object SpotifyEngine {
                 pendingAutoPlayUrl = null
                 return@launch
             }
-            val inWebPlayer = SpotiPlayApp.activePort != null &&
-                _authState.value.currentUrl.startsWith("https://open.spotify.com")
-            if (inWebPlayer) {
-                pendingAutoPlayUrl = null
-                sendToExtension(JSONObject().apply {
-                    put("type", "control")
-                    put("action", "SPA_PLAY")
-                    put("url", webUrl)
-                })
-            } else {
-                pendingAutoPlayUrl = webUrl
-                SpotiPlayApp.mainSession?.loadUri(webUrl)
-            }
+            pendingAutoPlayUrl = webUrl
+            SpotiPlayApp.mainSession?.loadUri(webUrl)
         }
     }
 
     fun triggerClickPlayIfPending() {
         if (pendingAutoPlayUrl != null) {
-            pendingAutoPlayUrl = null
-            sendControl("CLICK_PLAY")
+            if (sendControl("CLICK_PLAY")) {
+                pendingAutoPlayUrl = null
+            }
         }
     }
 
-    private fun sendControl(action: String) {
-        sendToExtension(JSONObject().apply {
+    private fun sendControl(action: String): Boolean {
+        return sendToExtension(JSONObject().apply {
             put("type", "control")
             put("action", action)
         })
     }
 
-    fun sendToExtension(payload: JSONObject) {
-        runCatching { SpotiPlayApp.activePort?.postMessage(payload) }
+    fun sendToExtension(payload: JSONObject): Boolean {
+        val port = SpotiPlayApp.activePort ?: return false
+        return runCatching {
+            port.postMessage(payload)
+            true
+        }.getOrDefault(false)
     }
 }

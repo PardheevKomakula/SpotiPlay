@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.project.lol.engine.SpotifyEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
@@ -45,6 +46,10 @@ object SpotifyRepository {
 
     @Volatile
     var lastApiError: String? = null
+        private set
+
+    @Volatile
+    var lastLibraryError: String? = null
         private set
 
     private suspend fun resolveValidToken(): String? {
@@ -145,6 +150,12 @@ object SpotifyRepository {
                     }
                 }.getOrNull() ?: return@repeat
                 val (code, body) = respPair
+                if (body.contains("PersistedQueryNotFound")) {
+                    Log.w(TAG, "Pathfinder $operationName hash stale (PersistedQueryNotFound) — evicting")
+                    SpotifyEngine.pathfinderHashes.remove(operationName)
+                    lastApiError = "Pathfinder hash expired ($operationName)"
+                    return null
+                }
                 if (code in 200..299) {
                     val data = runCatching { JSONObject(body) }
                         .getOrNull()
@@ -163,7 +174,7 @@ object SpotifyRepository {
                     }
                 } else {
                     lastApiError = "Pathfinder HTTP $code ($operationName)"
-                    Log.w(TAG, "Pathfinder $operationName on $ep failed: HTTP $code")
+                    Log.w(TAG, "Pathfinder $operationName on $ep failed: HTTP $code body=${body.take(300)}")
                     return@repeat
                 }
             }
@@ -304,15 +315,15 @@ object SpotifyRepository {
         if (!SpotifyEngine.pathfinderHashes.containsKey("home")) {
             return@withContext emptyList()
         }
-        val pfHome = pathfinderQuery(
-            "home",
-            JSONObject().apply {
-                put("timeZone", java.util.TimeZone.getDefault().id)
-                put("sp_t", "")
-                put("facet", "")
-                put("sectionItemsLimit", 10)
-            }
-        )
+        val capturedVars = SpotifyEngine.pathfinderVariables["home"]
+            ?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val vars = capturedVars ?: JSONObject().apply {
+            put("timeZone", java.util.TimeZone.getDefault().id)
+            put("sp_t", "")
+            put("facet", "")
+            put("sectionItemsLimit", 10)
+        }
+        val pfHome = pathfinderQuery("home", vars)
         val pfSections = parsePathfinderHome(pfHome)
         if (pfSections.isNotEmpty()) {
             saveCachedHome(context, pfSections)
@@ -368,82 +379,124 @@ object SpotifyRepository {
     }
 
     private suspend fun fetchLikedSongs(): List<SpotifyTrack> {
+        val all = LinkedHashMap<String, SpotifyTrack>()
+        var pfComplete = false
+
         if (SpotifyEngine.pathfinderHashes.containsKey("fetchLibraryTracks")) {
-            val pf = pathfinderQuery(
-                "fetchLibraryTracks",
-                JSONObject().apply {
-                    put("offset", 0)
+            var offset = 0
+            while (offset < 5000) {
+                val pf = pathfinderQuery("fetchLibraryTracks", JSONObject().apply {
+                    put("offset", offset)
                     put("limit", 50)
+                }) ?: break
+                val tracksObj = pf.optJSONObject("me")?.optJSONObject("library")?.optJSONObject("tracks")
+                val items = tracksObj?.optJSONArray("items") ?: break
+                if (items.length() == 0) {
+                    pfComplete = true
+                    break
                 }
-            )
-            val items = pf?.optJSONObject("me")?.optJSONObject("library")
-                ?.optJSONObject("tracks")?.optJSONArray("items")
-            if (items != null && items.length() > 0) {
-                val tracks = (0 until items.length()).mapNotNull { i ->
-                    val node = items.optJSONObject(i)?.optJSONObject("track") ?: return@mapNotNull null
+                for (i in 0 until items.length()) {
+                    val node = items.optJSONObject(i)?.optJSONObject("track") ?: continue
                     val data = node.optJSONObject("data") ?: node
                     if (data.optString("uri").isBlank()) {
-                        val fallbackUri = node.optString("_uri")
-                        if (fallbackUri.isNotBlank()) data.put("uri", fallbackUri)
+                        node.optString("_uri").takeIf { it.isNotBlank() }?.let { data.put("uri", it) }
                     }
-                    parsePathfinderTrackNode(data)
+                    parsePathfinderTrackNode(data)?.let { all[it.uri] = it }
                 }
-                if (tracks.isNotEmpty()) return tracks
+                offset += items.length()
+                val total = tracksObj.optInt("totalCount", -1)
+                Log.d(TAG, "fetchLibraryTracks page offset=$offset total=$total collected=${all.size}")
+                if (items.length() < 50 || (total >= 0 && offset >= total)) {
+                    pfComplete = true
+                    break
+                }
             }
+            if (pfComplete && all.isNotEmpty()) return all.values.toList()
         }
-        var json = apiGet("/me/tracks?limit=50")
-        if (json == null && lastApiError?.contains("429") == true) {
-            kotlinx.coroutines.delay(1200)
-            json = apiGet("/me/tracks?limit=50")
-        }
-        return json?.optJSONArray("items")?.let { arr ->
-            (0 until arr.length()).mapNotNull {
-                parseTrack(arr.optJSONObject(it)?.optJSONObject("track"))
+
+        // REST fallback, paginated (max limit is 50 per page)
+        var offset = 0
+        while (offset < 5000) {
+            var json = apiGet("/me/tracks?limit=50&offset=$offset")
+            if (json == null && lastApiError?.contains("429") == true) {
+                kotlinx.coroutines.delay(1200)
+                json = apiGet("/me/tracks?limit=50&offset=$offset")
             }
-        } ?: emptyList()
+            val arr = json?.optJSONArray("items") ?: break
+            if (arr.length() == 0) break
+            for (i in 0 until arr.length()) {
+                parseTrack(arr.optJSONObject(i)?.optJSONObject("track"))?.let { all[it.uri] = it }
+            }
+            offset += arr.length()
+            if (json.isNull("next")) break
+        }
+        return all.values.toList()
     }
 
     suspend fun fetchLibrary(): LibraryData = withContext(Dispatchers.IO) {
         coroutineScope {
+            lastLibraryError = null
             val likedDef = async { fetchLikedSongs() }
 
-            // 1. Primary: Pathfinder `libraryV3` using captured variables from Web Player
+            val hasLibV3Hash = SpotifyEngine.pathfinderHashes.containsKey("libraryV3")
+            val hasCapturedVars = SpotifyEngine.pathfinderVariables.containsKey("libraryV3")
+            Log.d(TAG, "libraryV3 hashPresent=$hasLibV3Hash capturedVarsPresent=$hasCapturedVars")
+
             var pfLibData = LibraryData()
-            if (SpotifyEngine.pathfinderHashes.containsKey("libraryV3")) {
+            var pfErr: String? = null
+            if (hasLibV3Hash) {
                 val capturedVars = SpotifyEngine.pathfinderVariables["libraryV3"]
                     ?.let { runCatching { JSONObject(it) }.getOrNull() }
                 val vars = (capturedVars ?: JSONObject().apply {
                     put("filters", JSONArray())
                     put("order", JSONObject.NULL)
                     put("textFilter", "")
-                    put("features", JSONArray().apply {
-                        put("LIKED_SONGS"); put("YOUR_EPISODES"); put("ALBUMS"); put("ARTISTS")
-                    })
                     put("flatten", false)
                     put("expandedFolders", JSONArray())
                     put("folderUri", JSONObject.NULL)
                     put("includeFoldersWhenFlattening", true)
-                }).apply {
                     put("limit", 50)
                     put("offset", 0)
+                }).apply {
+                    if (!has("limit") || optInt("limit", 0) <= 0) put("limit", 50)
+                    put("offset", 0)
                 }
-                val pfLib = pathfinderQuery("libraryV3", vars)
-                pfLibData = parsePathfinderLibrary(pfLib)
+                var pfLib = pathfinderQuery("libraryV3", vars)
+                if (pfLib == null && !hasCapturedVars) {
+                    val altHash = "e25e473b160efdd4ababa7d98aa909ce0e5ab9c49c81f6d040da077a09e34ab3"
+                    if (SpotifyEngine.pathfinderHashes["libraryV3"] != altHash) {
+                        SpotifyEngine.pathfinderHashes["libraryV3"] = altHash
+                        pfLib = pathfinderQuery("libraryV3", vars)
+                    }
+                }
+                if (pfLib == null) {
+                    pfErr = lastApiError ?: "libraryV3 returned null"
+                } else {
+                    pfLibData = parsePathfinderLibrary(pfLib)
+                    if (pfLibData.playlists.isEmpty() && pfLibData.albums.isEmpty() && pfLibData.artists.isEmpty()) {
+                        Log.w(TAG, "libraryV3 returned 0 parsed items! Raw snippet: ${pfLib.toString().take(1500)}")
+                    }
+                }
+                Log.d(TAG, "pf lib: pl=${pfLibData.playlists.size} al=${pfLibData.albums.size} ar=${pfLibData.artists.size} err=$pfErr")
             }
 
             val scraped = SpotifyEngine.scrapedLibraryData.value
 
-            val playlistsDef = if (pfLibData.playlists.isEmpty() && scraped.playlists.isEmpty()) {
+            val playlistsDef = if (pfLibData.playlists.isEmpty()) {
                 async {
-                    apiGet("/me/playlists?limit=50")?.optJSONArray("items")?.let { arr ->
+                    val res = apiGet("/me/playlists?limit=50")
+                    if (res == null) Log.w(TAG, "/me/playlists failed: $lastApiError")
+                    res?.optJSONArray("items")?.let { arr ->
                         (0 until arr.length()).mapNotNull { parsePlaylist(arr.optJSONObject(it)) }
                     } ?: emptyList()
                 }
             } else null
 
-            val albumsDef = if (pfLibData.albums.isEmpty() && scraped.albums.isEmpty()) {
+            val albumsDef = if (pfLibData.albums.isEmpty()) {
                 async {
-                    apiGet("/me/albums?limit=30")?.optJSONArray("items")?.let { arr ->
+                    val res = apiGet("/me/albums?limit=50")
+                    if (res == null) Log.w(TAG, "/me/albums failed: $lastApiError")
+                    res?.optJSONArray("items")?.let { arr ->
                         (0 until arr.length()).mapNotNull {
                             parseAlbum(arr.optJSONObject(it)?.optJSONObject("album"))
                         }
@@ -451,66 +504,117 @@ object SpotifyRepository {
                 }
             } else null
 
-            val artistsDef = if (pfLibData.artists.isEmpty() && scraped.artists.isEmpty()) {
+            val artistsDef = if (pfLibData.artists.isEmpty()) {
                 async {
-                    apiGet("/me/following?type=artist&limit=30")?.optJSONObject("artists")?.optJSONArray("items")?.let { arr ->
+                    val res = apiGet("/me/following?type=artist&limit=50")
+                    if (res == null) Log.w(TAG, "/me/following failed: $lastApiError")
+                    res?.optJSONObject("artists")?.optJSONArray("items")?.let { arr ->
                         (0 until arr.length()).mapNotNull { parseArtist(arr.optJSONObject(it)) }
                     } ?: emptyList()
                 }
             } else null
 
+            val finalPlaylists = pfLibData.playlists
+                .ifEmpty { playlistsDef?.await().orEmpty() }
+                .ifEmpty { scraped.playlists }
+            val finalAlbums = pfLibData.albums
+                .ifEmpty { albumsDef?.await().orEmpty() }
+                .ifEmpty { scraped.albums }
+            val finalArtists = pfLibData.artists
+                .ifEmpty { artistsDef?.await().orEmpty() }
+                .ifEmpty { scraped.artists }
+
+            if (finalPlaylists.isEmpty() && finalAlbums.isEmpty() && finalArtists.isEmpty()) {
+                lastLibraryError = pfErr ?: lastApiError ?: "No playlists/albums returned (hash=$hasLibV3Hash)"
+            }
+            Log.d(TAG, "final lib: liked=${likedDef.await().size} pl=${finalPlaylists.size} al=${finalAlbums.size} ar=${finalArtists.size} err=$lastLibraryError")
+
             LibraryData(
                 likedSongs = likedDef.await(),
-                playlists = pfLibData.playlists
-                    .ifEmpty { playlistsDef?.await().orEmpty() }
-                    .ifEmpty { scraped.playlists },
-                albums = pfLibData.albums
-                    .ifEmpty { albumsDef?.await().orEmpty() }
-                    .ifEmpty { scraped.albums },
-                artists = pfLibData.artists
-                    .ifEmpty { artistsDef?.await().orEmpty() }
-                    .ifEmpty { scraped.artists }
+                playlists = finalPlaylists,
+                albums = finalAlbums,
+                artists = finalArtists
             )
         }
     }
 
     suspend fun fetchPlaylistDetails(playlistId: String): PlaylistDetails? = withContext(Dispatchers.IO) {
-        if (SpotifyEngine.pathfinderHashes.containsKey("fetchPlaylist")) {
-            val pf = pathfinderQuery(
-                "fetchPlaylist",
-                JSONObject().apply {
-                    put("uri", "spotify:playlist:$playlistId")
-                    put("offset", 0)
-                    put("limit", 50)
-                }
-            )?.optJSONObject("playlistV2")
-            if (pf != null) {
-                val name = pf.optString("name")
+        val vars = JSONObject().apply {
+            put("uri", "spotify:playlist:$playlistId")
+            put("offset", 0)
+            put("limit", 50)
+            put("enableWatchFeedEntrypoint", false)
+        }
+        var pfData = if (SpotifyEngine.pathfinderHashes.containsKey("fetchPlaylist")) {
+            pathfinderQuery("fetchPlaylist", vars)
+        } else null
+        if (pfData == null) {
+            val altHash = "a65e12194ed5fc443a1cdebed5fabe33ca5b07b987185d63c72483867ad13cb4"
+            if (SpotifyEngine.pathfinderHashes["fetchPlaylist"] != altHash) {
+                SpotifyEngine.pathfinderHashes["fetchPlaylist"] = altHash
+                pfData = pathfinderQuery("fetchPlaylist", vars)
+            }
+        }
+        val pf = pfData?.optJSONObject("playlistV2")
+        val content = pf?.optJSONObject("content")
+        if (pf != null && content != null && pf.optString("name").isNotBlank()) {
+            val total = content.optInt("totalCount", -1)
+            val tracks = readPlaylistPages(content, total, { row ->
+                row.optJSONObject("itemV2")?.optJSONObject("data")?.let(::parsePathfinderTrackNode)
+            }) { offset ->
+                vars.put("offset", offset)
+                pathfinderQuery("fetchPlaylist", vars)?.optJSONObject("playlistV2")?.optJSONObject("content")
+            }
+            if (tracks != null) {
                 val owner = pf.optJSONObject("ownerV2")?.optJSONObject("data")?.optString("name").orEmpty()
-                val img = pf.optJSONObject("images")?.optJSONArray("items")?.optJSONObject(0)
+                val image = pf.optJSONObject("images")?.optJSONArray("items")?.optJSONObject(0)
                     ?.optJSONArray("sources")?.optJSONObject(0)?.optString("url").orEmpty()
-                val content = pf.optJSONObject("content")
-                val total = content?.optInt("totalCount", 0) ?: 0
-                val items = content?.optJSONArray("items") ?: JSONArray()
-                val tracks = (0 until items.length()).mapNotNull { i ->
-                    val d = items.optJSONObject(i)?.optJSONObject("itemV2")?.optJSONObject("data") ?: return@mapNotNull null
-                    parsePathfinderTrackNode(d)
-                }
-                if (name.isNotBlank()) {
-                    return@withContext PlaylistDetails(
-                        SpotifyPlaylist(playlistId, "spotify:playlist:$playlistId", name, pf.optString("description"), owner, img, total),
-                        tracks
-                    )
-                }
+                val playlist = SpotifyPlaylist(playlistId, "spotify:playlist:$playlistId", pf.optString("name"),
+                    pf.optString("description"), owner, image, if (total >= 0) total else tracks.size)
+                return@withContext PlaylistDetails(playlist, tracks)
             }
         }
         val json = apiGet("/playlists/$playlistId") ?: return@withContext null
         val playlist = parsePlaylist(json) ?: return@withContext null
-        val items = json.optJSONObject("tracks")?.optJSONArray("items") ?: JSONArray()
-        val tracks = (0 until items.length()).mapNotNull {
-            parseTrack(items.optJSONObject(it)?.optJSONObject("track"))
+        val collection = if (json.has("tracks") && !json.has("items")) "tracks" else "items"
+        val path = "/playlists/$playlistId/$collection"
+        val embedded = json.optJSONObject(collection)
+        val first = embedded?.takeIf { it.has("items") } ?: apiGet("$path?limit=50&offset=0")
+            ?: return@withContext null
+        val total = first.optInt("total", -1)
+        val tracks = readPlaylistPages(first, total, { row ->
+            val item = row.optJSONObject("item") ?: row.optJSONObject("track")
+            parseTrack(item?.takeIf { it.optString("type", "track") == "track" })
+        }) { offset -> apiGet("$path?limit=50&offset=$offset") } ?: return@withContext null
+        PlaylistDetails(playlist.copy(trackCount = if (total >= 0) total else tracks.size), tracks)
+    }
+
+    internal suspend fun readPlaylistPages(
+        first: JSONObject,
+        total: Int,
+        parse: (JSONObject) -> SpotifyTrack?,
+        fetch: suspend (Int) -> JSONObject?
+    ): List<SpotifyTrack>? {
+        val tracks = mutableListOf<SpotifyTrack>()
+        var page = first
+        var offset = 0
+        while (true) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (page.optInt("offset", offset) != offset) return null
+            val rows = page.optJSONArray("items") ?: return null
+            for (index in 0 until rows.length()) {
+                rows.optJSONObject(index)?.let(parse)?.let(tracks::add)
+            }
+            offset += rows.length()
+            val hasMore = when {
+                page.has("next") -> !page.isNull("next")
+                total >= 0 -> offset < total
+                else -> rows.length() == 50
+            }
+            if (!hasMore) return tracks
+            if (rows.length() == 0) return null
+            page = fetch(offset) ?: return null
         }
-        PlaylistDetails(playlist, tracks)
     }
 
     suspend fun fetchAlbumDetails(albumId: String): AlbumDetails? = withContext(Dispatchers.IO) {
@@ -751,13 +855,17 @@ object SpotifyRepository {
         val result = mutableListOf<HomeSection>()
         for (i in 0 until sectionsArr.length()) {
             val sec = sectionsArr.optJSONObject(i) ?: continue
-            val secTitle = sec.optJSONObject("data")?.optJSONObject("title")?.optString("text").orEmpty()
+            val secData = sec.optJSONObject("data")
+            val secTitle = secData?.optJSONObject("title")?.optString("text").orEmpty()
+                .ifBlank { secData?.optJSONObject("title")?.optString("transformedLabel").orEmpty() }
                 .ifBlank { "For You" }
             val itemsArr = sec.optJSONObject("sectionItems")?.optJSONArray("items") ?: continue
             val items = mutableListOf<HomeItem>()
             for (j in 0 until itemsArr.length()) {
-                val wrapper = itemsArr.optJSONObject(j)?.optJSONObject("content")?.optJSONObject("data") ?: continue
-                val uri = wrapper.optString("uri")
+                val content = itemsArr.optJSONObject(j)?.optJSONObject("content") ?: continue
+                val rawData = content.optJSONObject("data") ?: continue
+                val wrapper = rawData.optJSONObject("data") ?: rawData
+                val uri = wrapper.optString("uri").ifBlank { content.optString("uri") }
                 val id = uri.substringAfterLast(":")
                 if (id.isBlank()) continue
                 val type = when {
@@ -768,9 +876,17 @@ object SpotifyRepository {
                 }
                 val title = wrapper.optString("name")
                     .ifBlank { wrapper.optJSONObject("profile")?.optString("name").orEmpty() }
+                    .ifBlank { wrapper.optString("title") }
                 if (title.isBlank()) continue
                 val subtitle = wrapper.optString("description")
                     .ifBlank { wrapper.optJSONObject("ownerV2")?.optJSONObject("data")?.optString("name").orEmpty() }
+                    .ifBlank {
+                        wrapper.optJSONObject("artists")?.optJSONArray("items")?.let { arr ->
+                            (0 until arr.length()).mapNotNull {
+                                arr.optJSONObject(it)?.optJSONObject("profile")?.optString("name")
+                            }.filter { it.isNotBlank() }.joinToString(", ")
+                        }.orEmpty()
+                    }
                 val img = wrapper.optJSONObject("images")?.optJSONArray("items")?.optJSONObject(0)
                     ?.optJSONArray("sources")?.optJSONObject(0)?.optString("url")
                     ?: wrapper.optJSONObject("coverArt")?.optJSONArray("sources")?.optJSONObject(0)?.optString("url")
@@ -822,10 +938,17 @@ object SpotifyRepository {
         val artists = mutableListOf<SpotifyArtist>()
         for (i in 0 until items.length()) {
             val row = items.optJSONObject(i) ?: continue
-            val d = row.optJSONObject("item")?.optJSONObject("data")
-                ?: row.optJSONObject("data")
-                ?: continue
-            val uri = d.optString("uri").ifBlank { row.optJSONObject("item")?.optString("_uri").orEmpty() }
+            val item = row.optJSONObject("item") ?: row
+            var d = item.optJSONObject("data") ?: item
+            if (d.optString("uri").isBlank()) {
+                d.optJSONObject("data")?.let { d = it }
+            }
+            val uri = listOf(
+                d.optString("uri"),
+                item.optString("_uri"),
+                item.optString("uri"),
+                row.optString("uri")
+            ).firstOrNull { it.isNotBlank() }.orEmpty()
             val id = uri.substringAfterLast(":")
             if (id.isBlank()) continue
             when {
@@ -833,7 +956,8 @@ object SpotifyRepository {
                     val img = d.optJSONObject("images")?.optJSONArray("items")?.optJSONObject(0)
                         ?.optJSONArray("sources")?.optJSONObject(0)?.optString("url").orEmpty()
                     val owner = d.optJSONObject("ownerV2")?.optJSONObject("data")?.optString("name").orEmpty()
-                    playlists.add(SpotifyPlaylist(id, uri, d.optString("name"), "", owner, img, 0))
+                    val count = d.optJSONObject("content")?.optInt("totalCount", 0) ?: 0
+                    playlists.add(SpotifyPlaylist(id, uri, d.optString("name"), "", owner, img, count))
                 }
                 uri.contains(":album:") -> {
                     val img = d.optJSONObject("coverArt")?.optJSONArray("sources")?.optJSONObject(0)?.optString("url").orEmpty()

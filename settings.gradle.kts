@@ -1,4 +1,14 @@
 pluginManagement {
+    // The R8 embedded in AGP 8.9 predates Kotlin 2.4 metadata.
+    buildscript {
+        repositories {
+            google()
+            mavenCentral()
+        }
+        dependencies {
+            classpath("com.android.tools:r8:9.1.55")
+        }
+    }
     repositories {
         google {
             content {
